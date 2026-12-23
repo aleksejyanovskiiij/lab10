@@ -24,7 +24,7 @@ ENROLLMENT_HEADER = """
 year term journal_id student_id subject direction study_form level check_type
 event_rows dated_rows current_rows current_valid current_dated current_zero
 current_mean current_positive_mean recorded_marks distinct_marks final_mark
-distinct_attestation_marks
+distinct_attestation_marks direction_name
 """.split()
 EXAMPLE_NAMES = """
 date_sentinel date_before_year date_after_next_year date_invalid empty_grade_type zero_grade
@@ -127,11 +127,11 @@ class Enrollment:
     def row(self, key):
         final_mark = next(iter(self.marks)) if len(self.marks) == 1 and self.valid_marks == self.recorded_marks else None
         return (
-            *key, *self.dimensions, self.event_rows, self.dated_rows, self.current_rows,
+            *key, *self.dimensions[:-1], self.event_rows, self.dated_rows, self.current_rows,
             self.current_valid, self.current_dated, self.current_zero,
             mean_for_bands(self.current_sum, self.current_valid),
             mean_for_bands(self.current_sum, self.current_valid - self.current_zero),
-            self.recorded_marks, len(self.marks), final_mark, len(self.attestation_marks),
+            self.recorded_marks, len(self.marks), final_mark, len(self.attestation_marks), self.dimensions[-1],
         )
 
 
@@ -192,6 +192,11 @@ def merge_key_stats(parts):
     return {**result, "first_conflicting_row": first, "max_size": maximum}
 
 
+def group_keys(level, code, name):
+    """Два независимых разреза для каждой строки события и каждой связки."""
+    return ("by_level", level.strip().casefold() or None), ("by_direction", code or None, name or None)
+
+
 class PartAudit:
     def __init__(self):
         self.quality = Counter()
@@ -199,6 +204,7 @@ class PartAudit:
         self.dates, self.grade_states, self.scales = Counter(), Counter(), Counter()
         self.periods = defaultdict(Period)
         self.date_by_type, self.dated_by_type = Counter(), Counter()
+        self.group_events, self.group_dated = Counter(), Counter()
         self.examples = defaultdict(list)
         self.ids = defaultdict(set)
         self.attestations = {}
@@ -223,7 +229,7 @@ class PartAudit:
             date, event_number, event_name, event_type, grade, maximum, grade_type,
             record_id, student, weight, journal, enroll, _, _, _, _, mark, rating,
             attestation, att_mark, att_rating, check_type, course_id, _,
-            direction, _, group, journal_copy, _, level, form, subject, term, year,
+            direction, direction_name, group, journal_copy, _, level, form, subject, term, year,
             requested, _,
         ) = raw
         at, date_state, g, gmax, grade_state, gr, w, entry, m, r, am, ar, _, t, y, ry = typed
@@ -267,6 +273,10 @@ class PartAudit:
         self.periods[y, t].update(student, journal, dated, gr)
         self.date_by_type[y, event_type or None] += 1
         self.dated_by_type[y, event_type or None] += dated
+        for group_key in group_keys(level, direction, direction_name):
+            event_key = (group_key, y, event_type or None)
+            self.group_events[event_key] += 1
+            self.group_dated[event_key] += dated
         for key, value in (
             ("students", student), ("journals", journal), ("groups", group),
             ("subjects", subject), ("directions", direction), ("attestations", attestation),
@@ -282,7 +292,7 @@ class PartAudit:
             update_repetition(self.attestations, attestation, source_row, (student or None, journal or None, am))
         if eligible:
             key = y, t, journal, student
-            dimensions = tuple(value or None for value in (subject, direction, form, level, check_type))
+            dimensions = tuple(value or None for value in (subject, direction, form, level, check_type, direction_name))
             enrollment = self.enrollments.get(key)
             if enrollment is None:
                 enrollment = self.enrollments[key] = Enrollment(dimensions)
@@ -409,12 +419,16 @@ class CohortAudit:
         self.strata = defaultdict(Average)
         self.associations = Counter()
         self.fails = Counter()
+        self.group_totals = Counter()
+        self.group_distribution = Counter()
+        self.group_associations = Counter()
+        self.group_fails = Counter()
 
     def add(self, row):
         (
             year, term, _, student, subject, direction, form, level, check_type,
             event_rows, dated_rows, _, current_valid, current_dated, current_zero,
-            current_mean, positive_mean, recorded_marks, distinct_marks, final_mark, distinct_att,
+            current_mean, positive_mean, recorded_marks, distinct_marks, final_mark, distinct_att, direction_name,
         ) = row
         year, term, event_rows, dated_rows, current_valid, current_dated, current_zero = map(
             int, (year, term, event_rows, dated_rows, current_valid, current_dated, current_zero)
@@ -449,6 +463,10 @@ class CohortAudit:
         else:
             band = "full"
         self.distribution[year, band] += 1
+        groups = group_keys(level, direction, direction_name)
+        for group in groups:
+            self.group_totals[group, year] += 1
+            self.group_distribution[group, year, band] += 1
 
         dimensions = (subject, direction, form, level, check_type)
         for variant, value, n in (
@@ -464,6 +482,42 @@ class CohortAudit:
                 band = "low" if value < .5 else "high" if value >= .8 else "middle"
                 self.associations[variant, year, band] += 1
                 self.fails[variant, year, band] += final_mark == 2
+                if variant == "current_mean":
+                    for group in groups:
+                        self.group_associations[group, year, band] += 1
+                        self.group_fails[group, year, band] += final_mark == 2
+
+    def group_metrics(self, events):
+        groups = defaultdict(lambda: {
+            "enrollment_summary": [], "grade_distribution": [], "date_by_type": [],
+            "mark_association": {"current_mean": []},
+        })
+
+        def ordered(counter):
+            # Сортируем внутри каждой группы по году и категории, включая пропуски.
+            return sorted(counter.items(), key=lambda item: tuple(map(order, item[0][1:])))
+
+        for (group, year), n in ordered(self.group_totals):
+            groups[group]["enrollment_summary"].append({"year": year, "n": n})
+        for (group, year, band), n in ordered(self.group_distribution):
+            groups[group]["grade_distribution"].append({"year": year, "band": band, "n": n})
+        for (group, year, kind), n in ordered(events.group_events):
+            groups[group]["date_by_type"].append({
+                "year": year, "event_type": kind, "n": n, "dated": events.group_dated[group, year, kind],
+            })
+        for (group, year, band), n in ordered(self.group_associations):
+            groups[group]["mark_association"]["current_mean"].append({
+                "year": year, "band": band, "n": n, "mark2": self.group_fails[group, year, band],
+            })
+
+        result = {"by_level": [], "by_direction": []}
+        for key in sorted(groups, key=lambda group: tuple(map(order, group))):
+            if key[0] == "by_level":
+                labels = {"level": key[1]}
+            else:
+                labels = {"direction_code": key[1], "direction_name": key[2]}
+            result[key[0]].append({**labels, **groups[key]})
+        return result
 
     def comparison(self, first, last):
         result = {}
@@ -543,7 +597,7 @@ def merge_parts(manifest, results, cohort_path, pool):
                 raise ValueError(f"Численность части не совпала с описанием: {part['name']}")
             total.n_duplicates += partial.n_duplicates
             total.quality.update(partial.quality)
-            for name in ("dates", "grade_states", "scales", "date_by_type", "dated_by_type"):
+            for name in ("dates", "grade_states", "scales", "date_by_type", "dated_by_type", "group_events", "group_dated"):
                 getattr(total, name).update(getattr(partial, name))
             for key, (low, high) in partial.bounds.items():
                 extend_range(total.bounds, key, low)
@@ -610,6 +664,7 @@ def merge_parts(manifest, results, cohort_path, pool):
             "attestation": merge_key_stats([summarize_repetitions(total.attestations.values())]),
         },
         "examples": {**total.examples, **conflict_examples},
+        **cohort.group_metrics(total),
         **cohort.metrics(),
     }
     validate(result)
@@ -630,6 +685,34 @@ def validate(metrics):
     )
     if not all(counts):
         raise RuntimeError(f"Нарушена сверка данных: {counts}")
+    for grouping in ("by_level", "by_direction"):
+        validate_groups(metrics, grouping)
+
+
+def validate_groups(metrics, grouping):
+    groups = metrics[grouping]
+    for field, key_fields, count_fields in (
+        ("enrollment_summary", ("year",), ("n",)),
+        ("grade_distribution", ("year", "band"), ("n",)),
+        ("date_by_type", ("year", "event_type"), ("n", "dated")),
+        ("mark_association", ("year", "band"), ("n", "mark2")),
+    ):
+        def summarize(rows):
+            totals = Counter()
+            for row in rows:
+                key = tuple(row[name] for name in key_fields)
+                for name in count_fields:
+                    totals[key, name] += row[name]
+            return totals
+
+        if field == "mark_association":
+            combined = chain.from_iterable(group[field]["current_mean"] for group in groups)
+            overall = metrics[field]["current_mean"]
+        else:
+            combined = chain.from_iterable(group[field] for group in groups)
+            overall = metrics[field]
+        if summarize(combined) != summarize(overall):
+            raise RuntimeError(f"Сумма по группам {grouping} расходится с общим срезом: {field}")
 
 
 def run(prepared, output, metrics, jobs):
